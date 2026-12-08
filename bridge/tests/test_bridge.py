@@ -330,7 +330,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(bridge.answer_owner_dialog('t', lambda: next(screens)))
         self.assertEqual(keys,['arrowDown','arrowDown','enter'])
         keys.clear()
-        stuck=iter([dialog, dialog])  # the highlight never moved: Enter is not pressed
+        stuck=iter([dialog]*4)  # the highlight never moved, even when tried again: Enter is not pressed
         with patch.object(bridge,'osascript',side_effect=lambda script,*args: keys.append(args[1]) if script==bridge.GHOSTTY_KEY else ''), \
              patch.object(bridge.time,'sleep'), self.assertRaises(ValueError):
             bridge.answer_owner_dialog('t', lambda: next(stuck))
@@ -357,6 +357,22 @@ class BridgeTests(unittest.TestCase):
              patch.object(bridge.time,'sleep'):
             self.assertTrue(bridge.answer_owner_dialog('t', lambda: next(screens)))
         self.assertEqual(keys,['arrowDown','arrowDown','enter'])
+    def test_the_limit_menu_is_answered_with_stop_and_never_with_credits(self):
+        menu='\n'.join(['  Agent "Builder G2" failed: You\'ve hit your Fable limit · resets Dec 13 at 3pm','',
+                        '* Waiting for 7 background agents to finish','─'*40,'',' What do you want to do?','',
+                        ' ❯ 1. Stop and wait for limit to reset','   2. Wait here, then continue automatically at Dec 13 at 3pm',
+                        '   3. Switch to usage credits','',' Enter to confirm · Esc to cancel'])
+        self.assertEqual(bridge.limit_dialog(menu),(1,1))
+        self.assertIsNone(bridge.owner_dialog(menu))
+        moved=menu.replace(' ❯ 1. Stop','   1. Stop').replace('   3. Switch',' ❯ 3. Switch')
+        self.assertEqual(bridge.limit_dialog(moved),(3,1))
+        self.assertIsNone(bridge.limit_dialog('\n'.join([' Do you want to proceed?',' ❯ 1. Yes','   2. No'])))
+        keys=[]
+        with patch.object(bridge,'osascript',side_effect=lambda script,*args: keys.append(args[1]) if script==bridge.GHOSTTY_KEY else ''), \
+             patch.object(bridge.time,'sleep'):
+            screens=iter([moved, menu])
+            self.assertTrue(bridge.choose('t', lambda: next(screens), bridge.limit_dialog, bridge.stops, 'stop'))
+        self.assertEqual(keys,['arrowUp','arrowUp','enter'])
     def test_a_message_held_by_the_account_dialog_is_not_taken_for_work(self):
         home=self.root/'home'; project=home/'.claude/projects/-x'; project.mkdir(parents=True)
         entry=lambda **fields: json.dumps(fields)

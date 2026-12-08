@@ -1727,7 +1727,10 @@ WRAPUP_TEXT = ("Side A: this session's Claude account is nearly out of usage, so
                "included. Reach a safe stopping point now: finish or pause the current step, save or commit work in "
                "progress, and let background agents and commands finish, or stop them. Then end your turn with a reply "
                "that contains {token}. After the move, Side A will tell you to continue.")
-RESUME_TEXT = "Side A moved this session to an account with room. Continue where you left off."
+RESUME_TEXT = ("Side A moved this session to an account with room. Continue where you left off, and start again any "
+               "background agents or commands that stopped during the move.")
+# At its prompt: idle, or idle with a background shell running.
+AT_PROMPT = ("idle", "shell")
 MENU_POINTER = re.compile(r"^(\s*[❯›]\s+)(\S.*?)\s*$")
 MENU_NUMBER = re.compile(r"^\d+\.\s+")
 OWNER_MARKS = ("belongs to another", "Started as", "Copy this session to", "Continue this session as")
@@ -1800,25 +1803,51 @@ def copies(label):
     return bool(label) and label.startswith(("Copy", "Continue")) and "ask again" not in label
 
 
-def answer_owner_dialog(terminal_id, read):
-    """Chooses the copy-and-continue option, then the same on a confirmation if one follows.
-    The highlight is moved with the arrow keys, and Enter is pressed only once the screen shows it
-    on the copy option."""
-    for answered in range(3):
-        shown = owner_dialog(read())
+def limit_dialog(screen):
+    """Claude Code's menu after a usage limit ("Stop and wait for limit to reset", "Wait here, then
+    continue automatically", "Switch to usage credits"): (highlighted position, position of the stop
+    option). Never the credits choice, which buys usage. None unless the menu is certainly this one."""
+    options, highlighted = screen_menu(screen)
+    if not any("usage credits" in label or label.startswith("Wait here") for label in options.values()):
+        return None
+    target = next((position for position, label in sorted(options.items()) if stops(label)), None)
+    return (highlighted, target) if target else None
+
+
+def stops(label):
+    return bool(label) and label.startswith("Stop") and "credits" not in label
+
+
+def choose(terminal_id, read, find, wanted, what):
+    """Moves the highlight of the menu `find` recognises to its target with the arrow keys, and presses
+    Enter only once the screen shows the highlight on an option `wanted` accepts. A menu that just
+    opened can drop keys for a moment, so a highlight that did not get there is moved once more.
+    False when `find` does not see the menu."""
+    for attempt in range(2):
+        shown = find(read())
         if not shown:
-            return answered > 0
+            return False
         highlighted, target = shown
         for _ in range(abs(target - highlighted)):
             osascript(GHOSTTY_KEY, terminal_id, "arrowDown" if target > highlighted else "arrowUp")
-            time.sleep(0.15)
-        time.sleep(0.4)
+            time.sleep(0.2)
+        time.sleep(0.5)
         screen = read()
         options, now = screen_menu(screen)
-        if not owner_dialog(screen) or not copies(options.get(now)):
-            raise ValueError("The account dialog's highlight did not reach the copy option; nothing was chosen.")
-        osascript(GHOSTTY_KEY, terminal_id, "enter")
-        time.sleep(1.5)
+        if find(screen) and wanted(options.get(now)):
+            osascript(GHOSTTY_KEY, terminal_id, "enter")
+            return True
+        time.sleep(2)
+    raise ValueError(f"The highlight did not reach {what}; nothing was chosen.")
+
+
+def answer_owner_dialog(terminal_id, read):
+    """Chooses the copy-and-continue option, then the same on the confirmation that follows. The
+    confirmation takes input only after a moment, so each new screen is given 3 seconds first."""
+    for answered in range(3):
+        if not choose(terminal_id, read, owner_dialog, copies, "the copy option"):
+            return answered > 0
+        time.sleep(3)
     raise ValueError("The account dialog kept asking; it is left open in its tab.")
 
 
@@ -1863,8 +1892,9 @@ def resume_after_move(pid, session, terminal, read):
                 return "refused"
         return None
 
-    # A refused message, the dialog its retry opens, the answer, and a message if none was waiting.
-    for _ in range(4):
+    # The limit menu, a refused message, the dialog its retry opens, the answer, and a message if
+    # none was waiting.
+    for _ in range(5):
         screen = read()
         if owner_dialog(screen):
             answered = time.time()
@@ -1874,9 +1904,15 @@ def resume_after_move(pid, session, terminal, read):
                 return
             if outcome == "dialog":
                 continue
+        elif limit_dialog(screen):
+            # The limit was the old login's: stop waiting for its reset, then carry on as the new one.
+            choose(terminal["id"], read, limit_dialog, stops, "the stop option")
+            if not wait_for(lambda: status() in AT_PROMPT and not limit_dialog(read()), 30, 2):
+                raise ValueError("The limit menu did not close; nothing else was typed.")
+            continue
         elif screen_menu(screen)[0]:
             raise ValueError("Its tab shows another question; nothing was typed.")
-        if status() != "idle":
+        if status() not in AT_PROMPT:
             raise ValueError("It is not waiting for input; nothing was typed.")
         # The account check runs when a message is sent: the dialog opens, or the message is refused
         # and the next one opens it.

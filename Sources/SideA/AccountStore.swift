@@ -58,6 +58,8 @@ final class AccountStore {
     @ObservationIgnored private var selectionGeneration = 0
     /// Recent (time, 5-hour percent) samples per account for the burn-rate forecast.
     @ObservationIgnored private var samples: [String: [(Double, Double)]] = [:]
+    /// Recent (time, percent) samples per account and limit ("<id> <window>"): how soon each fills.
+    @ObservationIgnored private var paces: [String: [(Double, Double)]] = [:]
     @ObservationIgnored private var exhaustedNotified = false
     /// Per account: the window reset already warned about, so each limit warns once.
     @ObservationIgnored private var paidWarned: [String: Double] = [:]
@@ -510,6 +512,7 @@ final class AccountStore {
             failing.remove(id)
             issues[id] = nil
             sample(id, value.fiveHour, at: started.timeIntervalSince1970)
+            pace(id, value.windows, at: started.timeIntervalSince1970)
         } catch {
             let message = error.localizedDescription
             // Idle: nobody has used the login since it expired, so the last reading still holds.
@@ -536,6 +539,26 @@ final class AccountStore {
         if let last = samples[id]?.last, five.percent < last.1 { samples[id] = [] }
         samples[id, default: []].append((now, five.percent))
         samples[id]?.removeAll { now - $0.0 > 1200 }
+    }
+    private func pace(_ id: String, _ windows: [UsageWindow], at now: Double) {
+        for window in windows {
+            let key = "\(id) \(window.id)"
+            if let last = paces[key]?.last, window.percent < last.1 { paces[key] = [] }
+            if let last = paces[key]?.last, last.0 >= now { continue }
+            paces[key, default: []].append((now, window.percent))
+            paces[key]?.removeAll { now - $0.0 > 1800 }
+        }
+    }
+    /// The group's account reaches Move-at soon in a limit its sessions need: within 5 points of it,
+    /// or within 15 minutes at its recent pace. Wrapping up takes minutes, and a limit reached first
+    /// stops every session wherever it is.
+    private func nearing(_ id: String, onFable: Bool, now: Double) -> Bool {
+        guard let value = plannable[id] else { return false }
+        return ([value.fiveHour, value.weekly] + (onFable ? [value.fable] : [])).contains { window in
+            guard let window, (window.resetsAt ?? 0) > now else { return false }
+            return window.percent >= Planner.full - 5
+                || (Planner.minutesToLimit(paces["\(id) \(window.id)"] ?? [], now: now) ?? .infinity) < 15
+        }
     }
     /// Refreshes what is due (menu open). The refresh button passes `force` but still
     /// respects backoff and never re-reads an account checked in the last minute.
@@ -648,7 +671,11 @@ final class AccountStore {
         // (Fable, paid usage, use on other devices).
         let live = now - (liveAt[account.id] ?? 0) < 600
         // A spent Fable limit can come back early (a reset), and only the endpoint shows it.
-        let interval: TimeInterval = live ? (fableSpent(account.id) ? 180 : 900) : isActive(account) ? (nearLimit(account.id) ? 90 : 180) : 600
+        // Nor are Fable's limits in the live readings: while sessions here run Fable and it is half
+        // used, read it often enough to see the end coming.
+        let filling = sessions.contains { $0.accountID == account.id && $0.onFable } && (usage[account.id]?.fable?.percent ?? 0) >= 50
+        let interval: TimeInterval = live ? (fableSpent(account.id) || filling ? 180 : 900)
+            : isActive(account) || filling ? (nearLimit(account.id) ? 90 : 180) : 600
         return Date().timeIntervalSince(usageAt[account.id] ?? .distantPast) >= interval - 1
     }
     /// Minutes until the account's 5-hour limit at its recent pace.
@@ -706,6 +733,7 @@ final class AccountStore {
             readAt[id] = Date(timeIntervalSince1970: live.at)
             if issues[id] == "offline" || issues[id] == "idle" { issues[id] = nil; failing.remove(id) }
             sample(id, live.windows.first { $0.id == "five_hour" }, at: live.at)
+            pace(id, live.windows, at: live.at)
             changed = true
         }
         if changed { saveUsageCache() }
@@ -761,8 +789,19 @@ final class AccountStore {
     /// Sessions to carry on after a move, one at a time: each reads its tab through the clipboard.
     @ObservationIgnored private var resumeQueue: [Int] = []
     @ObservationIgnored private var resumingQueue = false
-    /// The account refusal each session was last resumed from, so a failed attempt is not repeated.
-    @ObservationIgnored private var resumeTried: [Int: Double] = [:]
+    /// The stop each session was last resumed from, how often, and when last: a failed try is not
+    /// repeated at once, nor more than three times.
+    @ObservationIgnored private var resumeTried: [Int: (at: Double, tries: Int, last: Date)] = [:]
+    /// When Claude Code stopped this session over its login's move: it refused to send for it (at its
+    /// prompt, or with the account dialog open), or it shows the limit menu of an account it was moved
+    /// off while the one it has now has room for it.
+    private func stoppedByMove(_ session: LiveSession) -> Double? {
+        if let at = session.ownerRefusedAt { return at }
+        guard session.status == "waiting", session.limitHit != nil, session.limitHere == false, let at = session.limitAt,
+              let id = session.accountID, let value = plannable[id],
+              !Planner.isSpent(value, onFable: session.onFable, now: Date().timeIntervalSince1970) else { return nil }
+        return at
+    }
 
     /// Before a slot's login moves, its working sessions are asked to reach a stopping point and to
     /// confirm with a token: the move stops whatever runs at that moment, since Claude Code refuses to
@@ -810,7 +849,7 @@ final class AccountStore {
                 let label = sessions.first { $0.pid == pid }?.name ?? "A session"
                 if let failure = await act(on: pid, .resume, automatic: true, reportError: false) {
                     // In front, the user may be typing there: try again once they leave the tab.
-                    if failure.hasPrefix("Skipped") { resumeTried[pid] = nil }
+                    if failure.hasPrefix("Skipped") { resumeTried[pid]?.tries -= 1; resumeTried[pid]?.last = .distantPast }
                     autopilotNote(String(pid), "\(label) not resumed: \(failure)")
                 } else {
                     autopilotNote(String(pid), "\(label) carries on after its account moved")
@@ -889,15 +928,19 @@ final class AccountStore {
         let stuck = value.filter { isStuck($0) }
         for session in stuck where !stuckNotified.contains(session.pid) {
             notify("\(session.name ?? "A session") is stuck on a limit",
-                   "\(name(session.accountID)) is out of usage for it. Autopilot trades its login to an account with room within a minute; then press Esc in its tab and type continue.")
+                   "\(name(session.accountID)) is out of usage for it. Autopilot trades its login to an account with room within a minute; Side A then stops the wait in its tab and has it carry on.")
         }
         stuckNotified = Set(stuck.map(\.pid))
-        // Claude Code stopped a session because its login now belongs to another account: answer its
-        // account dialog with a one-time copy to the current login, and have it carry on.
+        // Claude Code stopped a session over its login's move: Side A stops a stale limit wait, answers
+        // the account dialog with a one-time copy to the current login, and has it carry on. A failed
+        // try is repeated twice, two minutes apart.
         let moment = Date().timeIntervalSince1970
-        for session in value where config.smartMode && session.status == "idle" && session.inTerminal && !actingOn.contains(session.pid) {
-            guard let at = session.ownerRefusedAt, moment - at < 3 * 3600, resumeTried[session.pid] != at else { continue }
-            resumeTried[session.pid] = at
+        for session in value where config.smartMode && session.inTerminal && !actingOn.contains(session.pid)
+            && ["idle", "shell", "waiting"].contains(session.status ?? "") {
+            guard let at = stoppedByMove(session), moment - at < 3 * 3600 else { continue }
+            let tried = resumeTried[session.pid].flatMap { $0.at == at ? $0 : nil }
+            if let tried, tried.tries >= 3 || Date().timeIntervalSince(tried.last) < 120 { continue }
+            resumeTried[session.pid] = (at, (tried?.tries ?? 0) + 1, Date())
             resume([session.pid])
         }
         // A limit error ends the turn: once the login has moved, the session only needs "continue".
@@ -906,7 +949,7 @@ final class AccountStore {
             guard let at = session.limitAt, now - at < 1800, limitReported[session.pid] != at else { continue }
             limitReported[session.pid] = at
             notify("\(session.name ?? "A session") hit its \(session.limitHit ?? "") limit",
-                   "Autopilot moves its login to an account with room. Once it has, type continue in its tab.")
+                   "Autopilot moves its login to an account with room; Side A then answers the prompts in its tab and has it carry on.")
         }
     }
 
@@ -993,32 +1036,37 @@ final class AccountStore {
                 }
                 // A group stays while its account has room for its models: every move stops its running
                 // sessions at Claude Code's "belongs to another account" check, so a move is only for need.
-                // Once its sessions were asked to wrap up, the move goes ahead.
-                if wrapups[slot]?.from != id, usable(account) { continue }
+                // Working sessions are asked to wrap up while the account nears its end, so they stop at a
+                // safe point rather than at the limit; once asked, the move goes ahead.
+                let theirs = sessions.filter { $0.accountID == id }
+                let early = usable(account) && theirs.contains { $0.status == "busy" && $0.inTerminal }
+                    && nearing(id, onFable: theirs.contains(where: \.onFable), now: now)
+                if wrapups[slot]?.from != id, usable(account), !early { continue }
                 var share = false
                 // Sessions that all run other models don't need Fable room, here or where they go.
-                let theirs = sessions.filter { $0.accountID == id }
                 let fableFree = !theirs.isEmpty && theirs.allSatisfy { $0.model != nil && !$0.onFable }
+                // Somewhere else: when it leaves early, this account still counts as usable.
+                let others = free.filter { $0.id != id }
                 // The account new commands start on, while no session uses it: a Fable group may take it,
                 // and new commands follow the group to the slot it lands in.
                 let selector = current.flatMap { c in c == id || slots.values.contains(c) || signingIn.contains(c) ? nil
                     : config.accounts.first { $0.id == c && $0.provider == provider } }
                 var target = fableFree
-                    ? Planner.best(free, usage: self.plannable, active: id, now: now, ignoringModelLimits: true, preferRoom: true)
-                    : Planner.best(free + [selector].compactMap { $0 }, usage: plannable, active: id, now: now, preferRoom: true)
+                    ? Planner.best(others, usage: self.plannable, active: id, now: now, ignoringModelLimits: true, preferRoom: true)
+                    : Planner.best(others + [selector].compactMap { $0 }, usage: plannable, active: id, now: now, preferRoom: true)
                 if target == nil, let pick = fableShare(id, slots: slots, current: current, now: now) { target = pick; share = true }
                 if target == nil, !fableFree, let pick = await makeRoom(id, slots: &slots, free: free.filter { $0.id != id },
                                                                         usage: plannable, current: current, now: now) { target = pick }
                 // This account's Fable is spent and nothing is below the switch target: take whatever
                 // Fable room is left, so the Fable sessions keep running a while longer.
                 if target == nil, !fableFree, let mine = plannable[id], Planner.isSpent(mine, onFable: true, now: now) {
-                    target = Planner.best(free + [selector].compactMap { $0 }, usage: plannable, active: id, now: now, lastResort: true, preferRoom: true)
+                    target = Planner.best(others + [selector].compactMap { $0 }, usage: plannable, active: id, now: now, lastResort: true, preferRoom: true)
                 }
                 // No Fable room anywhere and this account is about to stop every session on it:
                 // move anyway, so the sessions on other models keep running.
                 if target == nil, !fableFree, let mine = self.plannable[id],
                    [mine.fiveHour, mine.weekly].contains(where: { ($0?.resetsAt ?? 0) > now && ($0?.percent ?? 0) >= Planner.limited }) {
-                    target = Planner.best(free, usage: self.plannable, active: id, now: now, ignoringModelLimits: true, preferRoom: true)
+                    target = Planner.best(others, usage: self.plannable, active: id, now: now, ignoringModelLimits: true, preferRoom: true)
                 }
                 guard let best = target, best != id else {
                     // Asked to wrap up, but no move after all: the account has room again, or nowhere has room.
