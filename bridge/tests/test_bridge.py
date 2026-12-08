@@ -232,8 +232,8 @@ class BridgeTests(unittest.TestCase):
         with patch.object(Path,'home',return_value=home), patch.object(bridge.subprocess,'run',side_effect=ps), \
              patch.object(bridge,'mac_email',return_value='a@x'), patch.object(bridge,'read_secret',return_value=None):
             result=bridge.live_sessions(self.root,{'accounts':[a,b]})
-        self.assertEqual(result,[{'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
-                                 {'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
+        self.assertEqual(result,[{'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
+                                 {'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
     def test_a_session_is_attributed_to_whoever_its_slot_login_belongs_to(self):
         home=self.root/'home'; sessions=home/'.claude/sessions'; sessions.mkdir(parents=True)
         a={'id':str(uuid.uuid4()),'name':'A','email':'a@x'}; b={'id':str(uuid.uuid4()),'name':'B','email':'b@x'}
@@ -293,6 +293,48 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(bridge.session_limit('f'),('fable',bridge.epoch('2026-10-07T20:00:00Z')))
             self.assertEqual(bridge.session_limit('w')[0],'weekly')
             self.assertEqual(bridge.session_limit('r'),(None,None))  # a later normal reply: recovered
+    def test_a_wrap_up_confirmation_and_an_owner_refusal_are_read_from_the_transcript(self):
+        home=self.root/'home'; project=home/'.claude/projects/-x'; project.mkdir(parents=True)
+        line=lambda kind, text, **extra: json.dumps({'type':kind,'timestamp':'2026-12-08T04:21:32Z','message':{'content':[{'type':'text','text':text}]}, **extra})
+        asked=line('user','... end your turn with a reply that contains SIDEA-READY-abc123.')
+        confirmed=line('assistant','Committed and stopped. SIDEA-READY-abc123')
+        refused=line('assistant','This session belongs to another account, so nothing was sent.',apiError='stored_login_refused',isApiErrorMessage=True)
+        agent=line('assistant','SIDEA-READY-ffffff',isSidechain=True)
+        (project/'asked.jsonl').write_text(asked+'\n')
+        (project/'ready.jsonl').write_text(asked+'\n'+confirmed+'\n'+agent+'\n')
+        (project/'moved.jsonl').write_text(asked+'\n'+confirmed+'\n'+line('user','Side A moved this session')+'\n'+refused+'\n')
+        (project/'recovered.jsonl').write_text(refused+'\n'+line('assistant','carrying on')+'\n')
+        with patch.object(Path,'home',return_value=home):
+            self.assertEqual(bridge.session_marks('asked'),(None,None))  # the token in Side A's own message is no confirmation
+            self.assertEqual(bridge.session_marks('ready'),('SIDEA-READY-abc123',None))  # a subagent's reply is not the session's
+            self.assertEqual(bridge.session_marks('moved'),('SIDEA-READY-abc123',bridge.epoch('2026-12-08T04:21:32Z')))
+            self.assertEqual(bridge.session_marks('recovered'),(None,None))
+    def test_the_account_dialog_is_answered_only_when_it_is_certainly_on_screen(self):
+        dialog='\n'.join(['● Earlier I listed:','  1. Exit the app','  2. Change things','',
+                          ' This session belongs to another account','',' Started as a@example.com',' Logged in as b@example.com','',
+                          ' ❯ 1. Exit Claude Code','   2. Change login','   3. Copy to b@example.com and continue',
+                          "   4. Continue, and don't ask again for b@example.com",'      You won\'t be asked again','',' Enter to confirm'])
+        self.assertEqual(bridge.screen_menu(dialog)[1],1)
+        self.assertEqual(bridge.owner_dialog(dialog),(1,3))  # the one-time copy, never "don't ask again"
+        confirm='\n'.join([' Copy this session to b@example.com?',' Continuing this conversation in a new account shares its history',
+                           '   1. Go Back',' ❯ 2. Copy and continue'])
+        self.assertEqual(bridge.owner_dialog(confirm),(2,2))
+        prompt='\n'.join(['● Done: 1. one 2. two','  1. Exit Claude Code','  2. Change login','  3. Copy to b and continue','─'*20,'❯ ','─'*20])
+        self.assertIsNone(bridge.owner_dialog(prompt))  # no highlighted menu at the bottom: the prompt
+        permission='\n'.join([' This session belongs to another account (quoted earlier)',' Do you want to proceed?',' ❯ 1. Yes','   2. No'])
+        self.assertIsNone(bridge.owner_dialog(permission))  # some other menu
+        keys=[]
+        screens=iter([dialog, dialog.replace(' ❯ 1. Exit','   1. Exit').replace('   3. Copy',' ❯ 3. Copy'), '❯ '])
+        with patch.object(bridge,'osascript',side_effect=lambda script,*args: keys.append(args[1]) if script==bridge.GHOSTTY_KEY else ''), \
+             patch.object(bridge.time,'sleep'):
+            self.assertTrue(bridge.answer_owner_dialog('t', lambda: next(screens)))
+        self.assertEqual(keys,['arrowDown','arrowDown','enter'])
+        keys.clear()
+        stuck=iter([dialog, dialog])  # the highlight never moved: Enter is not pressed
+        with patch.object(bridge,'osascript',side_effect=lambda script,*args: keys.append(args[1]) if script==bridge.GHOSTTY_KEY else ''), \
+             patch.object(bridge.time,'sleep'), self.assertRaises(ValueError):
+            bridge.answer_owner_dialog('t', lambda: next(stuck))
+        self.assertNotIn('enter',keys)
     def test_model_is_found_behind_long_tool_output(self):
         home=self.root/'home'; project=home/'.claude/projects/-x'; project.mkdir(parents=True)
         reply=json.dumps({'type':'assistant','effort':'high','message':{'model':'claude-opus-5-5','content':[]}})

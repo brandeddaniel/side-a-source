@@ -65,6 +65,33 @@ import Testing
     #expect(migrated.selectedID == legacy.selectedID && migrated.smartMode)
 }
 
+@Test func runningSessionsStayPutAndMoveWhereTheNextMoveIsFurthest() {
+    let now = 1_000_000.0, hour = 3600.0
+    let home = Account(name: "Home", ready: true, allowAuto: true)
+    let soon = Account(name: "Soon", ready: true, allowAuto: true)
+    let roomy = Account(name: "Roomy", ready: true, allowAuto: true)
+    func usage(_ five: Double, _ week: Double, weekReset: Double, capacity: Double? = nil) -> AccountUsage {
+        AccountUsage(windows: [UsageWindow(id: "five_hour", label: "5-hour", percent: five, resetsAt: now + 2 * hour),
+                               UsageWindow(id: "seven_day", label: "Weekly", percent: week, resetsAt: weekReset)], capacity: capacity)
+    }
+    var table = [home.id: usage(60, 50, weekReset: now + 6 * 24 * hour),
+                 soon.id: usage(20, 60, weekReset: now + 12 * hour),      // urgent: 40% expires in 12 hours
+                 roomy.id: usage(5, 10, weekReset: now + 6 * 24 * hour)]  // the most room
+    let accounts = [home, soon, roomy]
+    // The quota planner would move a usable group to burn expiring quota; running sessions stay.
+    #expect(Planner.best(accounts, usage: table, active: home.id, now: now) == soon.id)
+    #expect(Planner.best(accounts, usage: table, active: home.id, now: now, preferRoom: true) == home.id)
+    // Out of room: they go to the account with the most room left, not the most urgent one.
+    table[home.id] = usage(97, 50, weekReset: now + 6 * 24 * hour)
+    #expect(Planner.best(accounts, usage: table, active: home.id, now: now, preferRoom: true) == roomy.id)
+    // Room counts the tighter limit and the plan's size.
+    table[roomy.id] = usage(5, 85, weekReset: now + 6 * 24 * hour)
+    #expect(Planner.best(accounts, usage: table, active: home.id, now: now, preferRoom: true) == soon.id)
+    table[soon.id] = usage(20, 60, weekReset: now + 12 * hour, capacity: 1)
+    table[roomy.id] = usage(5, 70, weekReset: now + 6 * 24 * hour, capacity: 20)
+    #expect(Planner.best(accounts, usage: table, active: home.id, now: now, preferRoom: true) == roomy.id)
+}
+
 @Test func plannerBurnsExpiringQuotaFirstAndPrimesIdleWindows() {
     let now = 1_000_000.0, hour = 3600.0
     let soon = Account(name: "Soon", ready: true, allowAuto: true)

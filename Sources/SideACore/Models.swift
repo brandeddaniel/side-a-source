@@ -160,6 +160,10 @@ public struct LiveSession: Codable, Equatable, Sendable, Identifiable {
     public var limitHere: Bool?
     /// Commands it started that are still running; a restart would kill them.
     public var runningJobs: Int?
+    /// The newest wrap-up token it confirmed in a reply, before its login moves to another account.
+    public var readyToken: String?
+    /// When Claude Code last refused to send for it because its login now belongs to another account.
+    public var ownerRefusedAt: Double?
     /// Side A may exit and resume it: nothing it started is still running.
     public var restartable: Bool { inTerminal && (runningJobs ?? 0) == 0 }
     /// When its transcript last changed, and whether its last entry ended a turn.
@@ -465,8 +469,19 @@ public enum Planner {
         return max((full - last.1) / perMinute - since, 0)
     }
 
+    /// How long an account lasts the group that moves to it: the smaller of its 5-hour and tightest
+    /// weekly room, in Pro-plan percent.
+    public static func room(_ usage: AccountUsage, now: Double, ignoringModelLimits: Bool = false) -> Double {
+        let five = 100 - (live(usage.fiveHour, now)?.percent ?? 0)
+        let week = 100 - (tightestWeekly(usage, now, ignoringModelLimits: ignoringModelLimits)?.percent ?? 0)
+        return min(five, week) * (usage.capacity ?? 1)
+    }
+
+    /// `preferRoom` is for running sessions: every move stops them at Claude Code's account check,
+    /// so they keep a usable account and otherwise go where the next move is furthest away,
+    /// rather than where quota expires soonest.
     public static func best(_ candidates: [Account], usage: [String: AccountUsage], active: String?, now: Double,
-                            ignoringModelLimits: Bool = false, lastResort: Bool = false) -> String? {
+                            ignoringModelLimits: Bool = false, lastResort: Bool = false, preferRoom: Bool = false) -> String? {
         let eligible = candidates.filter { account in
             guard account.ready, account.allowAuto, let value = usage[account.id], !value.stale else { return false }
             // Only move to an account with real room; the active one may run up to the limit.
@@ -475,6 +490,11 @@ public enum Planner {
             return hasHeadroom(value, now: now, ignoringModelLimits: ignoringModelLimits) && (account.id == active || lastResort
                 || ((live(value.fiveHour, now)?.percent ?? 0) < switchTarget
                     && (tightestWeekly(value, now, ignoringModelLimits: ignoringModelLimits)?.percent ?? 0) < switchTarget))
+        }
+        if preferRoom {
+            if let active, eligible.contains(where: { $0.id == active }) { return active }
+            return eligible.max { room(usage[$0.id]!, now: now, ignoringModelLimits: ignoringModelLimits)
+                < room(usage[$1.id]!, now: now, ignoringModelLimits: ignoringModelLimits) }?.id
         }
         guard let top = eligible.map({ urgency(usage[$0.id]!, now: now) }).max() else { return nil }
         let pick = eligible.filter { urgency(usage[$0.id]!, now: now) >= top * 0.75 }

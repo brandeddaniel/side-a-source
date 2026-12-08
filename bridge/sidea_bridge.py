@@ -1371,6 +1371,42 @@ def session_limit(session_id):
     return None, None
 
 
+READY_TOKEN = re.compile(r"SIDEA-READY-[0-9a-f]{6}")
+
+
+def assistant_text(entry):
+    content = (entry.get("message") or {}).get("content")
+    return content if isinstance(content, str) else " ".join(
+        part.get("text", "") for part in content or [] if isinstance(part, dict) and isinstance(part.get("text"), str))
+
+
+def session_marks(session_id):
+    """What the transcript says about a move: the newest wrap-up token the session confirmed in a
+    reply (Side A types the request; the token in that user message does not count), and when its
+    latest main-thread reply was Claude Code refusing to send because the login changed account
+    ("This session belongs to another account, so nothing was sent")."""
+    refused, latest = None, None
+    for line in reversed(transcript_tail(session_id)):
+        # Once the latest entry is known, only a line that can hold a token matters.
+        if latest is not None and b"SIDEA-READY-" not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("isSidechain") or entry.get("type") not in ("assistant", "user"):
+            continue
+        if latest is None:
+            latest = entry
+            if entry.get("type") == "assistant" and entry.get("apiError") == "stored_login_refused":
+                refused = epoch(entry.get("timestamp"))
+        if entry.get("type") == "assistant":
+            found = READY_TOKEN.findall(assistant_text(entry))
+            if found:
+                return found[-1], refused
+    return None, refused
+
+
 def live_sessions(root, config):
     """Running Claude Code sessions, the model each last replied with, and the account it runs on:
     the profile in its environment, or the Mac login when it has none."""
@@ -1413,7 +1449,8 @@ def live_sessions(root, config):
         since = data.get("statusUpdatedAt")
         limit, limit_at = session_limit(data["sessionId"])
         activity, ended = session_activity(data["sessionId"])
-        sessions.append({"limitHit": limit, "limitAt": limit_at,
+        ready, refused = session_marks(data["sessionId"])
+        sessions.append({"readyToken": ready, "ownerRefusedAt": refused, "limitHit": limit, "limitAt": limit_at,
                          "limitHere": bool(limit and limit_at and limit_at > moved), "lastActivity": activity, "turnEnded": ended,
                          "runningJobs": running_jobs(pid),"pid": pid, "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
                          "statusSince": since / 1000 if isinstance(since, (int, float)) else None,
@@ -1465,6 +1502,57 @@ GHOSTTY_IN_USE = """on run argv
         if id of focused terminal of selected tab of front window is (item 1 of argv) then return "yes"
     end tell
     return "no"
+end run"""
+
+
+# The text a terminal shows. Ghostty can only write it to a file and copy that file's path, so the
+# clipboard is saved first (every item, every type) and put back, unless something else was copied
+# meanwhile; the file is deleted.
+GHOSTTY_SCREEN = """use framework "AppKit"
+use scripting additions
+on run argv
+    set pb to current application's NSPasteboard's generalPasteboard()
+    set saved to {}
+    set held to pb's pasteboardItems()
+    if held is not missing value then
+        repeat with anItem in (held as list)
+            set entry to {}
+            repeat with t in ((anItem's types()) as list)
+                set d to (anItem's dataForType:t)
+                if d is not missing value then set end of entry to {t, d}
+            end repeat
+            set end of saved to entry
+        end repeat
+    end if
+    set countBefore to pb's changeCount()
+    tell application "Ghostty" to perform action "write_screen_file:copy,plain" on (first terminal whose id is (item 1 of argv))
+    set waited to 0
+    repeat while (pb's changeCount()) = countBefore and waited < 40
+        delay 0.05
+        set waited to waited + 1
+    end repeat
+    set countAfter to pb's changeCount()
+    if countAfter is countBefore then return ""
+    set thePath to (pb's stringForType:(current application's NSPasteboardTypeString))
+    set theText to ""
+    if thePath is not missing value then
+        set s to (current application's NSString's stringWithContentsOfFile:thePath encoding:(current application's NSUTF8StringEncoding) |error|:(missing value))
+        if s is not missing value then set theText to s as text
+        current application's NSFileManager's defaultManager()'s removeItemAtPath:thePath |error|:(missing value)
+    end if
+    if (pb's changeCount()) = countAfter then
+        pb's clearContents()
+        set restored to current application's NSMutableArray's array()
+        repeat with entry in saved
+            set newItem to current application's NSPasteboardItem's alloc()'s init()
+            repeat with pair in entry
+                (newItem's setData:(item 2 of pair) forType:(item 1 of pair))
+            end repeat
+            (restored's addObject:newItem)
+        end repeat
+        if (count of saved) > 0 then pb's writeObjects:restored
+    end if
+    return theText
 end run"""
 
 
@@ -1634,6 +1722,134 @@ def resuming(session_id):
     return any("--resume" in line and session_id in line for line in result.stdout.splitlines())
 
 
+WRAPUP_TEXT = ("Side A: this session's Claude account is nearly out of usage, so Side A will move it to another account "
+               "in a few minutes. The move stops whatever is running at that moment, background agents and workflows "
+               "included. Reach a safe stopping point now: finish or pause the current step, save or commit work in "
+               "progress, and let background agents and commands finish, or stop them. Then end your turn with a reply "
+               "that contains {token}. After the move, Side A will tell you to continue.")
+RESUME_TEXT = "Side A moved this session to an account with room. Continue where you left off."
+MENU_LINE = re.compile(r"^\s*([❯›])?\s*(\d+)\.\s+(\S.*?)\s*$")
+OWNER_MARKS = ("belongs to another", "Started as", "Copy this session to", "Continue this session as")
+OWNER_OTHERS = ("Exit Claude Code", "Change login", "Go Back")
+
+
+def screen_reader(root, terminal_id):
+    """Reads the terminal's screen. One read at a time across bridge runs: two at once would each
+    save the other's file path as the user's clipboard and put that back."""
+    def read():
+        with selection_lock(root, "screen.lock"):
+            return osascript(GHOSTTY_SCREEN, terminal_id)
+    return read
+
+
+def screen_menu(screen):
+    """The numbered menu at the bottom of a terminal's screen, as {number: label}, and the highlighted
+    number; ({}, None) when the bottom of the screen is no menu. Numbered lines higher up (a list in
+    the conversation) are not part of it: the menu is the run that counts down to 1 from the bottom."""
+    options, highlighted = {}, None
+    for line in reversed([line for line in screen.splitlines() if line.strip()][-30:]):
+        match = MENU_LINE.match(line)
+        if not match:
+            continue  # an option's description, a rule or the status line
+        number = int(match.group(2))
+        if options and number != min(options) - 1:
+            options, highlighted = {}, None  # not part of the run that ends at the bottom
+        options[number] = match.group(3)
+        if match.group(1):
+            highlighted = number
+        if number == 1:
+            break
+    if 1 not in options or highlighted is None:
+        return {}, None
+    return options, highlighted
+
+
+def owner_dialog(screen):
+    """Claude Code's "This session belongs to another account" menu, or the confirmation after it:
+    (highlighted option, the option that copies or continues the session on the current login).
+    Never the "don't ask again" choice. None unless the menu is certainly this one, so nothing is
+    pressed on a guess."""
+    options, highlighted = screen_menu(screen)
+    bottom = "\n".join(screen.splitlines()[-40:])
+    if not options or not any(mark in bottom for mark in OWNER_MARKS):
+        return None
+    if not any(label.startswith(OWNER_OTHERS) for label in options.values()):
+        return None
+    target = next((number for number, label in sorted(options.items()) if label.startswith(("Copy", "Continue"))
+                   and "ask again" not in label), None)
+    return (highlighted, target) if target else None
+
+
+def answer_owner_dialog(terminal_id, read):
+    """Chooses the copy-and-continue option, then the same on a confirmation if one follows.
+    The highlight is moved with the arrow keys and checked on screen before Enter is pressed."""
+    for answered in range(3):
+        shown = owner_dialog(read())
+        if not shown:
+            return answered > 0
+        highlighted, target = shown
+        for _ in range(abs(target - highlighted)):
+            osascript(GHOSTTY_KEY, terminal_id, "arrowDown" if target > highlighted else "arrowUp")
+            time.sleep(0.15)
+        if target != highlighted:
+            time.sleep(0.4)
+            moved = owner_dialog(read())
+            if not moved or moved[0] != target:
+                raise ValueError("The account dialog's highlight did not reach the copy option; nothing was chosen.")
+        osascript(GHOSTTY_KEY, terminal_id, "enter")
+        time.sleep(1.5)
+    raise ValueError("The account dialog kept asking; it is left open in its tab.")
+
+
+def resume_after_move(pid, session, terminal, read):
+    """After the session's login moved to another account: Claude Code refuses to send until someone
+    chooses which account the conversation continues on. Answers that with the one-time copy to the
+    current login and has the session carry on. Types only at an empty prompt or into that dialog."""
+    status = lambda: (read_json_quiet(Path.home() / ".claude" / "sessions" / f"{pid}.json", {}) or {}).get("status")
+
+    def settle(since):
+        """What a message or an answer led to within 20 s: the dialog, work, a refusal, or nothing."""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            time.sleep(2)
+            if owner_dialog(read()):
+                return "dialog"
+            refused = session_marks(session["sessionId"])[1]
+            if refused and refused >= since:
+                return "refused"
+            if status() in ("busy", "waiting"):
+                # The dialog can lag the send by a moment: working means busy with no dialog, twice.
+                # Waiting is the resumed turn asking a question of its own.
+                time.sleep(2)
+                if owner_dialog(read()):
+                    return "dialog"
+                if status() in ("busy", "waiting"):
+                    return "working"
+        return None
+
+    for _ in range(3):
+        screen = read()
+        if owner_dialog(screen):
+            answered = time.time()
+            answer_owner_dialog(terminal["id"], read)
+            outcome = settle(answered)
+            if outcome == "working":
+                return
+            if outcome == "dialog":
+                continue
+        elif screen_menu(screen)[0]:
+            raise ValueError("Its tab shows another question; nothing was typed.")
+        if status() != "idle":
+            raise ValueError("It is not waiting for input; nothing was typed.")
+        # The account check runs when a message is sent: the dialog opens, or the message is refused
+        # and the next one opens it.
+        sent = time.time()
+        osascript(GHOSTTY_TYPE, terminal["id"], RESUME_TEXT)
+        if settle(sent) == "working":
+            return
+    raise ValueError("It did not carry on after the account dialog; type continue in its tab.")
+
+
 def wait_for(check, seconds, step=0.5):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -1644,10 +1860,12 @@ def wait_for(check, seconds, step=0.5):
     return None
 
 
-def session_action(root, pid, action, automatic=False):
+def session_action(root, pid, action, automatic=False, token=None):
     """Switches a running session to Opus (`/model opus`), or moves it to the account new commands
     use now: `/exit`, then resume the same conversation in the same tab. `rescue` first presses Esc
     to end a turn stuck on a spent limit, and afterwards types `continue` so the work carries on.
+    `wrapup` asks a working session to reach a stopping point before its login moves and to confirm
+    with `token`; `resume` answers the account dialog after the move and has the session carry on.
     Automatic actions skip the tab in front, where the user may be typing."""
     session = session_record(pid)
     records = [r for r in (read_json_quiet(p, None) for p in (Path.home() / ".claude" / "sessions").glob("*.json")) if isinstance(r, dict)]
@@ -1662,6 +1880,18 @@ def session_action(root, pid, action, automatic=False):
             in_use = True  # can't tell: leave the tab alone rather than risk typing over the user
         if in_use:
             raise ValueError("Skipped: that tab is in front, and you may be typing in it.")
+    if action == "wrapup":
+        if not (token and READY_TOKEN.fullmatch(token)):
+            raise ValueError("A wrap-up request needs its token.")
+        # Only a working session takes typed text as a message (queued until its next step); at a
+        # permission prompt or any other menu, Enter would answer it.
+        if session_record(pid).get("status") != "busy" or screen_menu(screen_reader(root, terminal["id"])())[0]:
+            raise ValueError("It is not working at an open prompt; nothing was typed.")
+        osascript(GHOSTTY_TYPE, terminal["id"], WRAPUP_TEXT.format(token=token))
+        return
+    if action == "resume":
+        resume_after_move(pid, session, terminal, screen_reader(root, terminal["id"]))
+        return
     if action in ("opus", "opus-continue"):
         osascript(GHOSTTY_TYPE, terminal["id"], "/model opus")
         if action == "opus-continue":
@@ -1869,8 +2099,9 @@ def main():
     commands.add_parser("sessions")
     action = commands.add_parser("session")
     action.add_argument("pid", type=int)
-    action.add_argument("action", choices=["opus", "opus-continue", "move", "focus", "rescue"])
+    action.add_argument("action", choices=["opus", "opus-continue", "move", "focus", "rescue", "wrapup", "resume"])
     action.add_argument("--auto", action="store_true")
+    action.add_argument("--token")
     commands.add_parser("live").add_argument("state", choices=["on", "off", "status"])
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
@@ -1894,7 +2125,7 @@ def main():
         print(json.dumps({"installed": shell_installed(root)}))
         return
     if args.command == "session":
-        session_action(root, args.pid, args.action, automatic=args.auto)
+        session_action(root, args.pid, args.action, automatic=args.auto, token=args.token)
         return
     if args.command == "fable":
         if args.state != "status":
