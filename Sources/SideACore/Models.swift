@@ -478,8 +478,9 @@ public enum Planner {
     }
 
     /// `preferRoom` is for running sessions: every move stops them at Claude Code's account check,
-    /// so they keep a usable account and otherwise go where the next move is furthest away,
-    /// rather than where quota expires soonest.
+    /// so they keep a usable account. When they must move: use it or lose it. Of the accounts with
+    /// room for a real stretch of work (a quarter of the most any offers), the one whose limit resets
+    /// first, so quota that would expire unused is spent before quota that keeps.
     public static func best(_ candidates: [Account], usage: [String: AccountUsage], active: String?, now: Double,
                             ignoringModelLimits: Bool = false, lastResort: Bool = false, preferRoom: Bool = false) -> String? {
         let eligible = candidates.filter { account in
@@ -493,8 +494,13 @@ public enum Planner {
         }
         if preferRoom {
             if let active, eligible.contains(where: { $0.id == active }) { return active }
-            return eligible.max { room(usage[$0.id]!, now: now, ignoringModelLimits: ignoringModelLimits)
-                < room(usage[$1.id]!, now: now, ignoringModelLimits: ignoringModelLimits) }?.id
+            let roomOf = { (account: Account) in room(usage[account.id]!, now: now, ignoringModelLimits: ignoringModelLimits) }
+            let resetOf = { (account: Account) in
+                tightestWeekly(usage[account.id]!, now, ignoringModelLimits: ignoringModelLimits)?.resetsAt ?? .infinity
+            }
+            guard let most = eligible.map(roomOf).max() else { return nil }
+            return eligible.filter { roomOf($0) >= most / 4 }
+                .min { (resetOf($0), -roomOf($0)) < (resetOf($1), -roomOf($1)) }?.id
         }
         guard let top = eligible.map({ urgency(usage[$0.id]!, now: now) }).max() else { return nil }
         let pick = eligible.filter { urgency(usage[$0.id]!, now: now) >= top * 0.75 }

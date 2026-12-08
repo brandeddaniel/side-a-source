@@ -1728,7 +1728,8 @@ WRAPUP_TEXT = ("Side A: this session's Claude account is nearly out of usage, so
                "progress, and let background agents and commands finish, or stop them. Then end your turn with a reply "
                "that contains {token}. After the move, Side A will tell you to continue.")
 RESUME_TEXT = "Side A moved this session to an account with room. Continue where you left off."
-MENU_LINE = re.compile(r"^\s*([❯›])?\s*(\d+)\.\s+(\S.*?)\s*$")
+MENU_POINTER = re.compile(r"^(\s*[❯›]\s+)(\S.*?)\s*$")
+MENU_NUMBER = re.compile(r"^\d+\.\s+")
 OWNER_MARKS = ("belongs to another", "Started as", "Copy this session to", "Continue this session as")
 OWNER_OTHERS = ("Exit Claude Code", "Change login", "Go Back")
 
@@ -1743,46 +1744,66 @@ def screen_reader(root, terminal_id):
 
 
 def screen_menu(screen):
-    """The numbered menu at the bottom of a terminal's screen, as {number: label}, and the highlighted
-    number; ({}, None) when the bottom of the screen is no menu. Numbered lines higher up (a list in
-    the conversation) are not part of it: the menu is the run that counts down to 1 from the bottom."""
-    options, highlighted = {}, None
-    for line in reversed([line for line in screen.splitlines() if line.strip()][-30:]):
-        match = MENU_LINE.match(line)
-        if not match:
-            continue  # an option's description, a rule or the status line
-        number = int(match.group(2))
-        if options and number != min(options) - 1:
-            options, highlighted = {}, None  # not part of the run that ends at the bottom
-        options[number] = match.group(3)
-        if match.group(1):
-            highlighted = number
-        if number == 1:
-            break
-    if 1 not in options or highlighted is None:
+    """The menu at the bottom of a terminal's screen, as {position: label} counted from 1 at the top,
+    and the highlighted position; ({}, None) when the bottom of the screen is no menu. Claude Code
+    draws a menu as a pointer (❯) before the highlighted option and the other options lined up with
+    its text, numbered ("❯ 1. Yes") or not ("❯ Exit Claude Code"). The options are the lines at that
+    column next to the pointer: deeper lines are an option's description, and a blank line or text
+    further left (the question, the footer) ends the menu. The prompt (❯ and typed text) is one line,
+    never a menu: a menu has two options at least."""
+    lines = [line.rstrip() for line in screen.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    bottom = lines[-30:]
+    at = next((index for index in range(len(bottom) - 1, -1, -1) if MENU_POINTER.match(bottom[index])), None)
+    if at is None:
         return {}, None
-    return options, highlighted
+    column = MENU_POINTER.match(bottom[at]).start(2)
+    def option(line):
+        if len(line) <= column or line[:column].strip() or line[column] == " ":
+            return None
+        return MENU_NUMBER.sub("", line[column:])
+    def run(indices):
+        found = []
+        for index in indices:
+            line = bottom[index]
+            if not line.strip() or len(line) - len(line.lstrip()) < column and not MENU_POINTER.match(line):
+                break  # a blank line, the question above or the footer below
+            label = option(line)
+            if label is not None:
+                found.append(label)
+        return found
+    above, below = run(range(at - 1, -1, -1)), run(range(at + 1, len(bottom)))
+    labels = above[::-1] + [MENU_NUMBER.sub("", MENU_POINTER.match(bottom[at]).group(2))] + below
+    if len(labels) < 2:
+        return {}, None
+    return {position: label for position, label in enumerate(labels, 1)}, len(above) + 1
 
 
 def owner_dialog(screen):
     """Claude Code's "This session belongs to another account" menu, or the confirmation after it:
-    (highlighted option, the option that copies or continues the session on the current login).
-    Never the "don't ask again" choice. None unless the menu is certainly this one, so nothing is
-    pressed on a guess."""
+    (highlighted position, position of the option that copies or continues the session on the
+    current login). Never the "don't ask again" choice. None unless the menu is certainly this one,
+    so nothing is pressed on a guess."""
     options, highlighted = screen_menu(screen)
     bottom = "\n".join(screen.splitlines()[-40:])
     if not options or not any(mark in bottom for mark in OWNER_MARKS):
         return None
     if not any(label.startswith(OWNER_OTHERS) for label in options.values()):
         return None
-    target = next((number for number, label in sorted(options.items()) if label.startswith(("Copy", "Continue"))
-                   and "ask again" not in label), None)
+    target = next((position for position, label in sorted(options.items()) if copies(label)), None)
     return (highlighted, target) if target else None
+
+
+def copies(label):
+    """The one-time choice that carries the session over to the current login."""
+    return bool(label) and label.startswith(("Copy", "Continue")) and "ask again" not in label
 
 
 def answer_owner_dialog(terminal_id, read):
     """Chooses the copy-and-continue option, then the same on a confirmation if one follows.
-    The highlight is moved with the arrow keys and checked on screen before Enter is pressed."""
+    The highlight is moved with the arrow keys, and Enter is pressed only once the screen shows it
+    on the copy option."""
     for answered in range(3):
         shown = owner_dialog(read())
         if not shown:
@@ -1791,43 +1812,59 @@ def answer_owner_dialog(terminal_id, read):
         for _ in range(abs(target - highlighted)):
             osascript(GHOSTTY_KEY, terminal_id, "arrowDown" if target > highlighted else "arrowUp")
             time.sleep(0.15)
-        if target != highlighted:
-            time.sleep(0.4)
-            moved = owner_dialog(read())
-            if not moved or moved[0] != target:
-                raise ValueError("The account dialog's highlight did not reach the copy option; nothing was chosen.")
+        time.sleep(0.4)
+        screen = read()
+        options, now = screen_menu(screen)
+        if not owner_dialog(screen) or not copies(options.get(now)):
+            raise ValueError("The account dialog's highlight did not reach the copy option; nothing was chosen.")
         osascript(GHOSTTY_KEY, terminal_id, "enter")
         time.sleep(1.5)
     raise ValueError("The account dialog kept asking; it is left open in its tab.")
 
 
+def sent_since(session_id, since):
+    """Whether the conversation sent a request since `since`: Claude Code logs each request of the
+    main thread before it goes out, and a refused message logs none. A session that looks busy may
+    only be holding a message behind the account dialog."""
+    for line in transcript_tail(session_id):
+        if b'"api-request"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("type") == "api-request" and entry.get("querySource", "repl_main_thread") == "repl_main_thread" \
+                and (epoch(entry.get("timestamp")) or 0) >= since:
+            return True
+    return False
+
+
 def resume_after_move(pid, session, terminal, read):
     """After the session's login moved to another account: Claude Code refuses to send until someone
     chooses which account the conversation continues on. Answers that with the one-time copy to the
-    current login and has the session carry on. Types only at an empty prompt or into that dialog."""
-    status = lambda: (read_json_quiet(Path.home() / ".claude" / "sessions" / f"{pid}.json", {}) or {}).get("status")
+    current login and has the session carry on. Types only at an empty prompt or into that dialog.
+    Done once a request went out: the copy runs under a new conversation id, read from the session's
+    record each time."""
+    record = lambda: read_json_quiet(Path.home() / ".claude" / "sessions" / f"{pid}.json", {}) or {}
+    status = lambda: record().get("status")
+    conversation = lambda: record().get("sessionId") or session["sessionId"]
 
     def settle(since):
-        """What a message or an answer led to within 20 s: the dialog, work, a refusal, or nothing."""
-        deadline = time.time() + 20
+        """What a message or an answer led to within 30 s: the dialog, a request, a refusal, or nothing."""
+        deadline = time.time() + 30
         while time.time() < deadline:
             time.sleep(2)
             if owner_dialog(read()):
                 return "dialog"
-            refused = session_marks(session["sessionId"])[1]
+            if sent_since(conversation(), since):
+                return "working"
+            refused = session_marks(conversation())[1]
             if refused and refused >= since:
                 return "refused"
-            if status() in ("busy", "waiting"):
-                # The dialog can lag the send by a moment: working means busy with no dialog, twice.
-                # Waiting is the resumed turn asking a question of its own.
-                time.sleep(2)
-                if owner_dialog(read()):
-                    return "dialog"
-                if status() in ("busy", "waiting"):
-                    return "working"
         return None
 
-    for _ in range(3):
+    # A refused message, the dialog its retry opens, the answer, and a message if none was waiting.
+    for _ in range(4):
         screen = read()
         if owner_dialog(screen):
             answered = time.time()

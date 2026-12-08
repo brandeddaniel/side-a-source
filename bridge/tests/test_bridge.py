@@ -335,6 +335,43 @@ class BridgeTests(unittest.TestCase):
              patch.object(bridge.time,'sleep'), self.assertRaises(ValueError):
             bridge.answer_owner_dialog('t', lambda: next(stuck))
         self.assertNotIn('enter',keys)
+    def test_the_unnumbered_account_dialog_of_claude_code_2_1_339_is_read(self):
+        # As Claude Code 2.1.339 draws it: no numbers, the pointer before the highlighted option.
+        dialog='\n'.join(['● Stopped at a safe point.','','▔'*60,'  This session belongs to another account','',
+                          '  Started as    poiuy','  Logged in as  qwertyu','','  ❯ Exit Claude Code','    Change login',
+                          '    Copy to qwertyu and continue','','  Enter to confirm · Esc to exit','',''])
+        self.assertEqual(bridge.screen_menu(dialog),({1:'Exit Claude Code',2:'Change login',3:'Copy to qwertyu and continue'},1))
+        self.assertEqual(bridge.owner_dialog(dialog),(1,3))
+        later='\n'.join(['  This session belongs to another account','  ❯ Exit Claude Code','    Change login',
+                         '    Continue this session as qwertyu','      Its organization\'s admins may be able to read it.',
+                         "    Continue, and don't ask again for qwertyu",'  Enter to confirm · Esc to exit'])
+        self.assertEqual(bridge.owner_dialog(later),(1,3))  # descriptions are not options; never "don't ask again"
+        trust='\n'.join([' Security guide','',' ❯ No, exit','   Yes, I trust this folder','',' Enter to confirm · Esc to cancel'])
+        self.assertEqual(bridge.screen_menu(trust),({1:'No, exit',2:'Yes, I trust this folder'},1))
+        self.assertIsNone(bridge.owner_dialog(trust))
+        typed='\n'.join(['─'*20,'❯ continue with the plan','─'*20,'  ⏵⏵ auto mode on'])
+        self.assertEqual(bridge.screen_menu(typed),({},None))  # the prompt with text in it is no menu
+        keys=[]
+        screens=iter([dialog, dialog.replace('  ❯ Exit','    Exit').replace('    Copy','  ❯ Copy'), '❯ '])
+        with patch.object(bridge,'osascript',side_effect=lambda script,*args: keys.append(args[1]) if script==bridge.GHOSTTY_KEY else ''), \
+             patch.object(bridge.time,'sleep'):
+            self.assertTrue(bridge.answer_owner_dialog('t', lambda: next(screens)))
+        self.assertEqual(keys,['arrowDown','arrowDown','enter'])
+    def test_a_message_held_by_the_account_dialog_is_not_taken_for_work(self):
+        home=self.root/'home'; project=home/'.claude/projects/-x'; project.mkdir(parents=True)
+        entry=lambda **fields: json.dumps(fields)
+        (project/'s.jsonl').write_text('\n'.join([
+            entry(type='api-request',timestamp='2026-12-08T16:40:00Z',querySource='repl_main_thread'),
+            entry(type='user',timestamp='2026-12-08T16:46:28Z',message={'role':'user','content':bridge.RESUME_TEXT}),
+            entry(type='assistant',timestamp='2026-12-08T16:46:28Z',apiError='stored_login_refused',message={'content':[]}),
+            entry(type='queue-operation',operation='enqueue',timestamp='2026-12-08T16:46:30Z'),
+            entry(type='api-request',timestamp='2026-12-08T16:46:40Z',querySource='agent:custom')])+'\n')
+        since=bridge.epoch('2026-12-08T16:46:27Z')
+        with patch.object(Path,'home',return_value=home):
+            self.assertFalse(bridge.sent_since('s',since))  # refused, then held: nothing went out
+            with open(project/'s.jsonl','a') as stream:
+                stream.write(entry(type='api-request',timestamp='2026-12-08T16:55:26Z',querySource='repl_main_thread')+'\n')
+            self.assertTrue(bridge.sent_since('s',since))
     def test_model_is_found_behind_long_tool_output(self):
         home=self.root/'home'; project=home/'.claude/projects/-x'; project.mkdir(parents=True)
         reply=json.dumps({'type':'assistant','effort':'high','message':{'model':'claude-opus-5-5','content':[]}})
