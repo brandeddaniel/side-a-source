@@ -228,18 +228,35 @@ class BridgeTests(unittest.TestCase):
         def ps(command,**_):
             if '-axo' in command:  # running_jobs: session 101 has a training run going
                 return subprocess.CompletedProcess(command,0,'500 101 /bin/zsh -c source /x/shell-snapshots/s.sh && train\n','')
-            pid=int(command[-1]); return subprocess.CompletedProcess(command,0 if pid in envs else 1,envs.get(pid,''),'')
+            pids=[int(pid) for pid in command[-1].split(',')]  # one call for every session
+            return subprocess.CompletedProcess(command,0 if set(pids)<=set(envs) else 1,''.join(f' {pid} {envs[pid]}\n' for pid in pids if pid in envs),'')
         with patch.object(Path,'home',return_value=home), patch.object(bridge.subprocess,'run',side_effect=ps), \
              patch.object(bridge,'mac_email',return_value='a@x'), patch.object(bridge,'read_secret',return_value=None):
             result=bridge.live_sessions(self.root,{'accounts':[a,b]})
-        self.assertEqual(result,[{'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
-                                 {'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
+        self.assertEqual(result,[{'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
+                                 {'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
+    def test_sessions_are_listed_with_two_ps_calls_however_many_run(self):
+        home=self.root/'home'; sessions=home/'.claude/sessions'; sessions.mkdir(parents=True)
+        for pid in range(101,111):
+            bridge.atomic_json(sessions/f'{pid}.json',{'pid':pid,'sessionId':f's{pid}','cwd':'/w','status':'idle'})
+        calls=[]
+        def ps(command,**_):
+            calls.append(command)
+            if '-axo' in command: return subprocess.CompletedProcess(command,0,'7 104 zsh -c source /x/shell-snapshots/a\n','')
+            # 110 has exited: ps leaves it out and exits 1.
+            return subprocess.CompletedProcess(command,1,''.join(f'  {pid} claude TERM=x\n' for pid in range(101,110)),'')
+        with patch.object(Path,'home',return_value=home), patch.object(bridge.subprocess,'run',side_effect=ps), \
+             patch.object(bridge,'mac_email',return_value=''):
+            result=bridge.live_sessions(self.root,{'accounts':[]})
+        self.assertEqual(len(calls),2)
+        self.assertEqual([s['pid'] for s in result],list(range(101,110)))
+        self.assertEqual({s['pid']:s['runningJobs'] for s in result if s['runningJobs']},{104:1})
     def test_a_session_is_attributed_to_whoever_its_slot_login_belongs_to(self):
         home=self.root/'home'; sessions=home/'.claude/sessions'; sessions.mkdir(parents=True)
         a={'id':str(uuid.uuid4()),'name':'A','email':'a@x'}; b={'id':str(uuid.uuid4()),'name':'B','email':'b@x'}
         bridge.atomic_json(sessions/'101.json',{'pid':101,'sessionId':'s1','cwd':'/w'})
         env=f"claude CLAUDE_SECURESTORAGE_CONFIG_DIR={self.root}/profiles/{b['id']}"
-        ps=lambda command,**_: subprocess.CompletedProcess(command,0,env,'')
+        ps=lambda command,**_: subprocess.CompletedProcess(command,0,'' if '-axo' in command else f'101 {env}\n','')
         # `/login` as A inside a session on B's slot left A's login there.
         with patch.object(Path,'home',return_value=home), patch.object(bridge.subprocess,'run',side_effect=ps), \
              patch.object(bridge,'read_secret',return_value={'claudeAiOauth':{}}), patch.object(bridge,'token_email',return_value='a@x'):

@@ -42,6 +42,9 @@ final class AccountStore {
     private var busyLogins: [String: String]?
     @ObservationIgnored private var reportAt = Date.distantPast
     @ObservationIgnored private var limitMarkerDate: Date?
+    /// The newest session-file change looked at, and when sessions were last re-read for one.
+    @ObservationIgnored private var sessionFilesSeen = Date.distantPast
+    @ObservationIgnored private var sessionsLookedAt = Date.distantPast
     var usage: [String: AccountUsage] = [:]
     var signingIn: Set<String> = []
     /// Why an account's numbers are not current: "idle", "signIn" or "offline". Absent when they are.
@@ -177,6 +180,8 @@ final class AccountStore {
                 // Wake early when the rate-limit hook fires, otherwise once a minute.
                 for _ in 0..<30 {
                     if self?.limitHit() == true || self?.liveChanged() == true { break }
+                    // A session that stops or opens a dialog is seen within seconds, not at the next tick.
+                    if self?.sessionsChanged() == true { await self?.refreshSessions() }
                     try? await Task.sleep(for: .seconds(2))
                 }
             }
@@ -797,9 +802,12 @@ final class AccountStore {
     /// off while the one it has now has room for it.
     private func stoppedByMove(_ session: LiveSession) -> Double? {
         if let at = session.ownerRefusedAt { return at }
+        let now = Date().timeIntervalSince1970
+        // A session re-reads its login within about 30 s of a move; a turn started before that would
+        // run on the old login and hit the same limit again.
         guard session.status == "waiting", session.limitHit != nil, session.limitHere == false, let at = session.limitAt,
-              let id = session.accountID, let value = plannable[id],
-              !Planner.isSpent(value, onFable: session.onFable, now: Date().timeIntervalSince1970) else { return nil }
+              now - (session.movedAt ?? 0) > 45, let id = session.accountID, let value = plannable[id],
+              !Planner.isSpent(value, onFable: session.onFable, now: now) else { return nil }
         return at
     }
 
@@ -968,6 +976,34 @@ final class AccountStore {
               date > liveSeen, Date().timeIntervalSince(liveSeen) > 15 else { return false }
         liveSeen = Date()
         return true
+    }
+    /// True when a session left work or opened a dialog since the last look, at most every 5 s, and
+    /// every 15 s while a resume waits for the user to leave its tab. Claude Code rewrites
+    /// ~/.claude/sessions/<pid>.json when a session's status changes, so this is a directory listing
+    /// and a stat per session; the bridge runs only when one changed.
+    private func sessionsChanged() -> Bool {
+        let now = Date()
+        guard config.smartMode, now.timeIntervalSince(sessionsLookedAt) > 5 else { return false }
+        if now.timeIntervalSince(sessionsLookedAt) > 15, resumeTried.values.contains(where: { $0.last == .distantPast }) {
+            sessionsLookedAt = now
+            return true
+        }
+        let key = URLResourceKey.contentModificationDateKey
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/sessions")
+        let changed = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [key])) ?? [])
+            .filter { $0.pathExtension == "json" }
+            .compactMap { url -> (URL, Date)? in
+                guard let date = try? url.resourceValues(forKeys: [key]).contentModificationDate, date > sessionFilesSeen else { return nil }
+                return (url, date)
+            }
+        guard let newest = changed.map(\.1).max() else { return false }
+        sessionFilesSeen = newest
+        struct State: Decodable { let status: String? }
+        let stopped = changed.contains { url, _ in
+            (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(State.self, from: $0) }?.status != "busy"
+        }
+        if stopped { sessionsLookedAt = now }
+        return stopped
     }
     /// True once per touch of the marker the opt-in StopFailure hook writes on a rate limit.
     private func limitHit() -> Bool {

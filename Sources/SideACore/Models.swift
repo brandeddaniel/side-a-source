@@ -158,6 +158,8 @@ public struct LiveSession: Codable, Equatable, Sendable, Identifiable {
     public var limitAt: Double?
     /// The limit was hit on the login the session has now, not on one it was moved off.
     public var limitHere: Bool?
+    /// When its login last moved to another account, in seconds since 1970.
+    public var movedAt: Double?
     /// Commands it started that are still running; a restart would kill them.
     public var runningJobs: Int?
     /// The newest wrap-up token it confirmed in a reply, before its login moves to another account.

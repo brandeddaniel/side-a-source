@@ -1347,6 +1347,27 @@ def running_jobs(pid):
     return jobs
 
 
+def session_processes(pids):
+    """Each running session's command line with its environment, and how many shell commands it
+    started are still running: two `ps` calls for all sessions, so Side A can look often."""
+    if not pids:
+        return {}, {}
+    commands, jobs = {}, {}
+    # A pid that has exited is left out (ps then exits 1 but still lists the others).
+    listing = subprocess.run(["ps", "-E", "-ww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                             capture_output=True, text=True)
+    for line in listing.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit():
+            commands[int(pid)] = command
+    listing = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True)
+    for line in listing.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1].isdigit() and "shell-snapshots" in parts[2]:
+            jobs[int(parts[1])] = jobs.get(int(parts[1]), 0) + 1
+    return commands, jobs
+
+
 LIMIT_KINDS = (("fable", "fable limit"), ("weekly", "weekly limit"), ("session", "session limit"))
 
 
@@ -1416,15 +1437,19 @@ def live_sessions(root, config):
     sessions = []
     # When each slot last changed login: a limit a session hit before then was another account's.
     swapped = read_json(swapped_path(root), {}) or {}
+    found = []
     for path in (Path.home() / ".claude" / "sessions").glob("*.json"):
         data = read_json_quiet(path, None)
         pid = data.get("pid") if isinstance(data, dict) else None
         if not isinstance(pid, int) or not isinstance(data.get("sessionId"), str) or data.get("cwd") == str(root):
             continue
-        result = subprocess.run(["ps", "-E", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-        if result.returncode != 0:
+        found.append(data)
+    commands, jobs = session_processes([data["pid"] for data in found])
+    for data in found:
+        pid = data["pid"]
+        if pid not in commands:
             continue  # not running any more
-        match = PROFILE_IN_ENV.search(result.stdout)
+        match = PROFILE_IN_ENV.search(commands[pid])
         if match:
             # The slot's login decides the account: `/login` inside a session replaces the login in
             # the slot it started on, so the slot's own account can be the wrong answer.
@@ -1451,8 +1476,8 @@ def live_sessions(root, config):
         activity, ended = session_activity(data["sessionId"])
         ready, refused = session_marks(data["sessionId"])
         sessions.append({"readyToken": ready, "ownerRefusedAt": refused, "limitHit": limit, "limitAt": limit_at,
-                         "limitHere": bool(limit and limit_at and limit_at > moved), "lastActivity": activity, "turnEnded": ended,
-                         "runningJobs": running_jobs(pid),"pid": pid, "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
+                         "limitHere": bool(limit and limit_at and limit_at > moved), "movedAt": moved or None,
+                         "lastActivity": activity, "turnEnded": ended, "runningJobs": jobs.get(pid, 0), "pid": pid, "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
                          "statusSince": since / 1000 if isinstance(since, (int, float)) else None,
                          "model": session_model(data["sessionId"]), "accountID": account})
     return sorted(sessions, key=lambda item: item["pid"])
