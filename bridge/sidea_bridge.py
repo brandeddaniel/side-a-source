@@ -1477,7 +1477,8 @@ def live_sessions(root, config):
         ready, refused = session_marks(data["sessionId"])
         sessions.append({"readyToken": ready, "ownerRefusedAt": refused, "limitHit": limit, "limitAt": limit_at,
                          "limitHere": bool(limit and limit_at and limit_at > moved), "movedAt": moved or None,
-                         "lastActivity": activity, "turnEnded": ended, "runningJobs": jobs.get(pid, 0), "pid": pid, "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
+                         "lastActivity": activity, "turnEnded": ended, "runningJobs": jobs.get(pid, 0), "pid": pid,
+                         "waitingFor": data.get("waitingFor"), "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
                          "statusSince": since / 1000 if isinstance(since, (int, float)) else None,
                          "model": session_model(data["sessionId"]), "accountID": account})
     return sorted(sessions, key=lambda item: item["pid"])
@@ -1616,12 +1617,19 @@ def session_record(pid):
     return data
 
 
+def plain_title(title):
+    return re.sub(r"^\W+\s", "", title).strip()
+
+
 def session_terminal(session, records, terminals):
     """The Ghostty terminal running a session: its title is the session name and its folder matches,
     or failing that, the terminal showing the session's tty."""
-    same_folder = [t for t in terminals if t["cwd"] == session.get("cwd")]
-    titles = session_titles(session)
-    named = [t for t in same_folder if t["title"] in titles]
+    # Ghostty may report the folder in other letter case (/Users/me/desktop/app for Desktop/App), and
+    # its title loses a leading symbol the name starts with ("❯ Fix it" shows as "Fix it").
+    folder = str(session.get("cwd") or "").casefold()
+    same_folder = [t for t in terminals if t["cwd"].casefold() == folder]
+    titles = {plain_title(title) for title in session_titles(session)}
+    named = [t for t in same_folder if plain_title(t["title"]) in titles]
     if len(named) == 1:
         return named[0]
     # Otherwise only the exact tty decides: a lone tab in the same folder may be a plain shell
@@ -1758,6 +1766,9 @@ RESUME_TEXT = ("Side A moved this session to an account with room. Continue wher
 AT_PROMPT = ("idle", "shell")
 MENU_POINTER = re.compile(r"^(\s*[❯›]\s+)(\S.*?)\s*$")
 MENU_NUMBER = re.compile(r"^\d+\.\s+")
+# The edges of Claude Code's prompt box: a rule, or in a narrow pane only the end of the top rule,
+# which holds the session's name (" ❯ Fix the login… ─" for a name that starts with ❯).
+RULE = re.compile(r"^\s*[─━▔]{3}|\s─$")
 OWNER_MARKS = ("belongs to another", "Started as", "Copy this session to", "Continue this session as")
 OWNER_OTHERS = ("Exit Claude Code", "Change login", "Go Back")
 
@@ -1778,33 +1789,37 @@ def screen_menu(screen):
     its text, numbered ("❯ 1. Yes") or not ("❯ Exit Claude Code"). The options are the lines at that
     column next to the pointer: deeper lines are an option's description, and a blank line or text
     further left (the question, the footer) ends the menu. The prompt (❯ and typed text) is one line,
-    never a menu: a menu has two options at least."""
+    never a menu, even when long text wraps onto more lines: it sits right under the box's top edge."""
     lines = [line.rstrip() for line in screen.splitlines()]
     while lines and not lines[-1]:
         lines.pop()
     bottom = lines[-30:]
-    at = next((index for index in range(len(bottom) - 1, -1, -1) if MENU_POINTER.match(bottom[index])), None)
-    if at is None:
-        return {}, None
+    at = next((index for index in range(len(bottom) - 1, -1, -1)
+               if MENU_POINTER.match(bottom[index]) and not RULE.search(bottom[index])), None)
+    if at is None or at > 0 and RULE.search(bottom[at - 1]):
+        return {}, None  # no pointer, or it is the prompt's, right under the box's top edge
     column = MENU_POINTER.match(bottom[at]).start(2)
     def option(line):
         if len(line) <= column or line[:column].strip() or line[column] == " ":
             return None
         return MENU_NUMBER.sub("", line[column:])
     def run(indices):
+        """The options one way from the pointer, and whether the prompt box's edge ended them."""
         found = []
         for index in indices:
             line = bottom[index]
+            if RULE.search(line):
+                return found, True
             if not line.strip() or len(line) - len(line.lstrip()) < column and not MENU_POINTER.match(line):
                 break  # a blank line, the question above or the footer below
             label = option(line)
             if label is not None:
                 found.append(label)
-        return found
-    above, below = run(range(at - 1, -1, -1)), run(range(at + 1, len(bottom)))
+        return found, False
+    (above, _), (below, boxed) = run(range(at - 1, -1, -1)), run(range(at + 1, len(bottom)))
     labels = above[::-1] + [MENU_NUMBER.sub("", MENU_POINTER.match(bottom[at]).group(2))] + below
-    if len(labels) < 2:
-        return {}, None
+    if len(labels) < 2 or boxed:
+        return {}, None  # one line, or typed text wrapping down to the prompt box's bottom edge
     return {position: label for position, label in enumerate(labels, 1)}, len(above) + 1
 
 

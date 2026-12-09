@@ -160,6 +160,8 @@ public struct LiveSession: Codable, Equatable, Sendable, Identifiable {
     public var limitHere: Bool?
     /// When its login last moved to another account, in seconds since 1970.
     public var movedAt: Double?
+    /// What it waits for while its status is "waiting": "dialog open" for a menu such as the account dialog.
+    public var waitingFor: String?
     /// Commands it started that are still running; a restart would kill them.
     public var runningJobs: Int?
     /// The newest wrap-up token it confirmed in a reply, before its login moves to another account.

@@ -798,11 +798,16 @@ final class AccountStore {
     /// repeated at once, nor more than three times.
     @ObservationIgnored private var resumeTried: [Int: (at: Double, tries: Int, last: Date)] = [:]
     /// When Claude Code stopped this session over its login's move: it refused to send for it (at its
-    /// prompt, or with the account dialog open), or it shows the limit menu of an account it was moved
-    /// off while the one it has now has room for it.
+    /// prompt, or with the account dialog open), it opened a dialog after the move, or it shows the
+    /// limit menu of an account it was moved off while the one it has now has room for it.
     private func stoppedByMove(_ session: LiveSession) -> Double? {
         if let at = session.ownerRefusedAt { return at }
         let now = Date().timeIntervalSince1970
+        // A background agent's report or a task notification queued after the move opens the account
+        // dialog without any refusal in the transcript: it only shows as a dialog that opened after the
+        // move. The bridge answers only when the screen shows that dialog.
+        if session.status == "waiting", session.waitingFor == "dialog open", let moved = session.movedAt,
+           let since = session.statusSince, since >= moved { return since }
         // A session re-reads its login within about 30 s of a move; a turn started before that would
         // run on the old login and hit the same limit again.
         guard session.status == "waiting", session.limitHit != nil, session.limitHere == false, let at = session.limitAt,
