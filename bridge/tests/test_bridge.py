@@ -233,8 +233,8 @@ class BridgeTests(unittest.TestCase):
         with patch.object(Path,'home',return_value=home), patch.object(bridge.subprocess,'run',side_effect=ps), \
              patch.object(bridge,'mac_email',return_value='a@x'), patch.object(bridge,'read_secret',return_value=None):
             result=bridge.live_sessions(self.root,{'accounts':[a,b]})
-        self.assertEqual(result,[{'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'waitingFor':None,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
-                                 {'readyToken':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'waitingFor':None,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
+        self.assertEqual(result,[{'readyToken':None,'readyAt':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':1,'pid':101,'waitingFor':None,'name':'n101','status':'busy','entrypoint':None,'statusSince':None,'model':'claude-fable-5-1','accountID':b['id']},
+                                 {'readyToken':None,'readyAt':None,'ownerRefusedAt':None,'limitHit':None,'limitAt':None,'limitHere':False,'movedAt':None,'lastActivity':None,'turnEnded':False,'runningJobs':0,'pid':102,'waitingFor':None,'name':'n102','status':'busy','entrypoint':None,'statusSince':None,'model':None,'accountID':a['id']}])
     def test_sessions_are_listed_with_two_ps_calls_however_many_run(self):
         home=self.root/'home'; sessions=home/'.claude/sessions'; sessions.mkdir(parents=True)
         for pid in range(101,111):
@@ -329,10 +329,10 @@ class BridgeTests(unittest.TestCase):
         (project/'moved.jsonl').write_text(asked+'\n'+confirmed+'\n'+line('user','Side A moved this session')+'\n'+refused+'\n')
         (project/'recovered.jsonl').write_text(refused+'\n'+line('assistant','carrying on')+'\n')
         with patch.object(Path,'home',return_value=home):
-            self.assertEqual(bridge.session_marks('asked'),(None,None))  # the token in Side A's own message is no confirmation
-            self.assertEqual(bridge.session_marks('ready'),('SIDEA-READY-abc123',None))  # a subagent's reply is not the session's
-            self.assertEqual(bridge.session_marks('moved'),('SIDEA-READY-abc123',bridge.epoch('2026-12-08T04:21:32Z')))
-            self.assertEqual(bridge.session_marks('recovered'),(None,None))
+            self.assertEqual(bridge.session_marks('asked'),(None,None,None))  # the token in Side A's own message is no confirmation
+            self.assertEqual(bridge.session_marks('ready'),('SIDEA-READY-abc123',None,bridge.epoch('2026-12-08T04:21:32Z')))  # a subagent's reply is not the session's
+            self.assertEqual(bridge.session_marks('moved'),('SIDEA-READY-abc123',bridge.epoch('2026-12-08T04:21:32Z'),None))  # something followed
+            self.assertEqual(bridge.session_marks('recovered'),(None,None,None))
     def test_the_account_dialog_is_answered_only_when_it_is_certainly_on_screen(self):
         dialog='\n'.join(['● Earlier I listed:','  1. Exit the app','  2. Change things','',
                           ' This session belongs to another account','',' Started as a@example.com',' Logged in as b@example.com','',
@@ -410,9 +410,32 @@ class BridgeTests(unittest.TestCase):
             return ''
         with patch.object(Path,'home',return_value=home), patch.object(bridge,'osascript',side_effect=act), \
              patch.object(bridge.time,'sleep'), patch.object(bridge,'sent_since',side_effect=lambda *_: state['sent']), \
-             patch.object(bridge,'session_marks',return_value=(None,None)):
+             patch.object(bridge,'session_marks',return_value=(None,None,None)):
             bridge.resume_after_move(7,{'sessionId':'s'},{'id':'t'},lambda: state['screen'])
         self.assertEqual((state['typed'],state['down'],state['sent']),(1,2,True))
+    def test_side_a_acts_in_the_tab_in_front_only_while_nobody_types_there(self):
+        # benchmarkbasketball at 7:35 PM: wrapped up, in front, its prompt empty.
+        box=lambda *typed: '\n'.join(['  SIDEA-READY-e59ce6','','✻ Sautéed for 45m 9s · done 7:31 PM',
+                                      '                    ✔ Update installed · /restart to apply',
+                                      ' Firstly I like this design style /Users/me/Downloads/DESIGN\\ \\(14\\… ─',
+                                      *typed,'─'*60,'  Desktop/GD-APP/benchmarkbasketball | Fable 5.2 | ctx: 28%',
+                                      '  ⏵⏵ auto mode on (shift+tab to cycle) · ← 13 agents'])
+        empty=box('❯')
+        self.assertEqual(bridge.prompt_text(empty),'')
+        refused=box('❯ Side A moved this session to an account with room. Continue where you',
+                    '  left off, and start again any background agents or commands that','  stopped during the move.')
+        self.assertEqual(bridge.prompt_text(refused),' '.join(bridge.RESUME_TEXT.split()))
+        typing=box('❯ can you also check the fil')
+        dialog='\n'.join(['▔'*40,'  This session belongs to another account','','  ❯ Exit Claude Code','    Change login',
+                          '    Copy to your current account and continue','','  Enter to confirm · Esc to exit'])
+        self.assertIsNone(bridge.prompt_text(dialog))
+        with patch.object(bridge.time,'sleep'):
+            self.assertTrue(bridge.untouched(lambda: empty))
+            self.assertTrue(bridge.untouched(lambda: refused))  # only Side A's own message, sent back
+            self.assertTrue(bridge.untouched(lambda: dialog))
+            self.assertFalse(bridge.untouched(lambda: typing))
+            screens=iter([empty, typing])  # the user started typing during the 3 s
+            self.assertFalse(bridge.untouched(lambda: next(screens)))
     def test_the_limit_menu_is_answered_with_stop_and_never_with_credits(self):
         menu='\n'.join(['  Agent "Builder G2" failed: You\'ve hit your Fable limit · resets Dec 13 at 3pm','',
                         '* Waiting for 7 background agents to finish','─'*40,'',' What do you want to do?','',

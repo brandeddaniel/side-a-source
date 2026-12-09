@@ -166,6 +166,8 @@ public struct LiveSession: Codable, Equatable, Sendable, Identifiable {
     public var runningJobs: Int?
     /// The newest wrap-up token it confirmed in a reply, before its login moves to another account.
     public var readyToken: String?
+    /// When it confirmed that token, while that reply is still its latest entry (nothing happened since).
+    public var readyAt: Double?
     /// When Claude Code last refused to send for it because its login now belongs to another account.
     public var ownerRefusedAt: Double?
     /// Side A may exit and resume it: nothing it started is still running.

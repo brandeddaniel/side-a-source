@@ -797,9 +797,12 @@ final class AccountStore {
     /// The stop each session was last resumed from, how often, and when last: a failed try is not
     /// repeated at once, nor more than three times.
     @ObservationIgnored private var resumeTried: [Int: (at: Double, tries: Int, last: Date)] = [:]
+    /// Resumes skipped because the user was typing in that tab: since when, and when last tried.
+    @ObservationIgnored private var resumeWaiting: [Int: (since: Date, last: Date)] = [:]
     /// When Claude Code stopped this session over its login's move: it refused to send for it (at its
-    /// prompt, or with the account dialog open), it opened a dialog after the move, or it shows the
-    /// limit menu of an account it was moved off while the one it has now has room for it.
+    /// prompt, or with the account dialog open), it opened a dialog after the move, it is still at the
+    /// stopping point it confirmed before the move, or it shows the limit menu of an account it was
+    /// moved off while the one it has now has room for it.
     private func stoppedByMove(_ session: LiveSession) -> Double? {
         if let at = session.ownerRefusedAt { return at }
         let now = Date().timeIntervalSince1970
@@ -808,6 +811,10 @@ final class AccountStore {
         // move. The bridge answers only when the screen shows that dialog.
         if session.status == "waiting", session.waitingFor == "dialog open", let moved = session.movedAt,
            let since = session.statusSince, since >= moved { return since }
+        // It stopped for the move, confirmed, and nothing happened since: the resume it is owed was
+        // skipped, failed, or lost to a restart of Side A. Two minutes first, for the planned resume.
+        if ["idle", "shell"].contains(session.status ?? ""), let ready = session.readyAt, let moved = session.movedAt,
+           moved > ready, now - moved > 120 { return ready }
         // A session re-reads its login within about 30 s of a move; a turn started before that would
         // run on the old login and hit the same limit again.
         guard session.status == "waiting", session.limitHit != nil, session.limitHere == false, let at = session.limitAt,
@@ -861,10 +868,16 @@ final class AccountStore {
                 let pid = resumeQueue.removeFirst()
                 let label = sessions.first { $0.pid == pid }?.name ?? "A session"
                 if let failure = await act(on: pid, .resume, automatic: true, reportError: false) {
-                    // In front, the user may be typing there: try again once they leave the tab.
-                    if failure.hasPrefix("Skipped") { resumeTried[pid]?.tries -= 1; resumeTried[pid]?.last = .distantPast }
+                    // The user was typing in that tab: not a failed try; tried again every 15 s.
+                    if failure.hasPrefix("Skipped") {
+                        resumeTried[pid]?.tries -= 1
+                        resumeWaiting[pid] = (resumeWaiting[pid]?.since ?? Date(), Date())
+                    } else {
+                        resumeWaiting[pid] = nil
+                    }
                     autopilotNote(String(pid), "\(label) not resumed: \(failure)")
                 } else {
+                    resumeWaiting[pid] = nil
                     autopilotNote(String(pid), "\(label) carries on after its account moved")
                 }
             }
@@ -956,6 +969,19 @@ final class AccountStore {
             resumeTried[session.pid] = (at, (tried?.tries ?? 0) + 1, Date())
             resume([session.pid])
         }
+        // A resume skipped while the user typed in its tab, after a move or a wrap-up, is tried again
+        // every 15 s for an hour, until it carries on or someone else got it working.
+        for (pid, waiting) in resumeWaiting {
+            let session = value.first { $0.pid == pid }
+            guard let session, session.status != "busy", Date().timeIntervalSince(waiting.since) < 3600 else {
+                resumeWaiting[pid] = nil
+                continue
+            }
+            if !actingOn.contains(pid), Date().timeIntervalSince(waiting.last) > 15 {
+                resumeWaiting[pid]?.last = Date()
+                resume([pid])
+            }
+        }
         // A limit error ends the turn: once the login has moved, the session only needs "continue".
         let now = Date().timeIntervalSince1970
         for session in value where session.limitHit != nil {
@@ -989,7 +1015,7 @@ final class AccountStore {
     private func sessionsChanged() -> Bool {
         let now = Date()
         guard config.smartMode, now.timeIntervalSince(sessionsLookedAt) > 5 else { return false }
-        if now.timeIntervalSince(sessionsLookedAt) > 15, resumeTried.values.contains(where: { $0.last == .distantPast }) {
+        if now.timeIntervalSince(sessionsLookedAt) > 15, !resumeWaiting.isEmpty {
             sessionsLookedAt = now
             return true
         }

@@ -1405,7 +1405,8 @@ def session_marks(session_id):
     """What the transcript says about a move: the newest wrap-up token the session confirmed in a
     reply (Side A types the request; the token in that user message does not count), and when its
     latest main-thread reply was Claude Code refusing to send because the login changed account
-    ("This session belongs to another account, so nothing was sent")."""
+    ("This session belongs to another account, so nothing was sent"); and when it confirmed, if that
+    reply is still its latest entry: it stopped for the move and nothing has happened since."""
     refused, latest = None, None
     for line in reversed(transcript_tail(session_id)):
         # Once the latest entry is known, only a line that can hold a token matters.
@@ -1424,8 +1425,8 @@ def session_marks(session_id):
         if entry.get("type") == "assistant":
             found = READY_TOKEN.findall(assistant_text(entry))
             if found:
-                return found[-1], refused
-    return None, refused
+                return found[-1], refused, epoch(entry.get("timestamp")) if entry is latest else None
+    return None, refused, None
 
 
 def live_sessions(root, config):
@@ -1474,8 +1475,8 @@ def live_sessions(root, config):
         since = data.get("statusUpdatedAt")
         limit, limit_at = session_limit(data["sessionId"])
         activity, ended = session_activity(data["sessionId"])
-        ready, refused = session_marks(data["sessionId"])
-        sessions.append({"readyToken": ready, "ownerRefusedAt": refused, "limitHit": limit, "limitAt": limit_at,
+        ready, refused, ready_at = session_marks(data["sessionId"])
+        sessions.append({"readyToken": ready, "readyAt": ready_at, "ownerRefusedAt": refused, "limitHit": limit, "limitAt": limit_at,
                          "limitHere": bool(limit and limit_at and limit_at > moved), "movedAt": moved or None,
                          "lastActivity": activity, "turnEnded": ended, "runningJobs": jobs.get(pid, 0), "pid": pid,
                          "waitingFor": data.get("waitingFor"), "name": data.get("name"), "status": data.get("status"), "entrypoint": data.get("entrypoint"),
@@ -1823,6 +1824,35 @@ def screen_menu(screen):
     return {position: label for position, label in enumerate(labels, 1)}, len(above) + 1
 
 
+def prompt_text(screen):
+    """What is typed in Claude Code's prompt box at the bottom of the screen, its wrapped lines joined:
+    "" when it is empty, None when no prompt box shows (a dialog or menu takes its place)."""
+    lines = [line.rstrip() for line in screen.splitlines()]
+    for index in range(len(lines) - 2, -1, -1):
+        if RULE.search(lines[index]) and lines[index + 1].startswith("❯"):
+            text = [lines[index + 1][1:]]
+            for line in lines[index + 2:]:
+                if RULE.search(line):
+                    return " ".join(" ".join(text).split())
+                text.append(line)
+            return None  # no bottom edge: not the prompt box
+    return None
+
+
+def untouched(read):
+    """Whether Side A may act in the tab the user has in front: it shows the account dialog or the limit
+    menu Side A answers, or its prompt is empty (or holds only Side A's own refused message) and stays
+    so for 3 s. Anything else typed there is the user's, and Side A waits."""
+    ours = ("", " ".join(RESUME_TEXT.split()))
+    screen = read()
+    if owner_dialog(screen) or limit_dialog(screen):
+        return True
+    if prompt_text(screen) not in ours:
+        return False
+    time.sleep(3)
+    return prompt_text(read()) in ours
+
+
 def owner_dialog(screen):
     """Claude Code's "This session belongs to another account" menu, or the confirmation after it:
     (highlighted position, position of the option that copies or continues the session on the
@@ -1991,7 +2021,7 @@ def session_action(root, pid, action, automatic=False, token=None):
             in_use = osascript(GHOSTTY_IN_USE, terminal["id"]).strip() == "yes"
         except ValueError:
             in_use = True  # can't tell: leave the tab alone rather than risk typing over the user
-        if in_use:
+        if in_use and not (action in ("wrapup", "resume") and untouched(screen_reader(root, terminal["id"]))):
             raise ValueError("Skipped: that tab is in front, and you may be typing in it.")
     if action == "wrapup":
         if not (token and READY_TOKEN.fullmatch(token)):
